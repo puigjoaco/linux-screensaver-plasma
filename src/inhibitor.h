@@ -16,6 +16,9 @@ public:
     void acquire();
     void release();
     bool isHeld() const;
+    // Whether another application is keeping the display awake. Only meaningful
+    // while this inhibitor is released: the answer does not say who holds it.
+    static bool heldByOthers();
     QString lastError() const;
 
 Q_SIGNALS:

@@ -17,6 +17,8 @@ public:
     ~IdleMonitor() override;
     void start(int timeoutMilliseconds, bool freshInterval = false);
     void stop();
+    // Wait for another complete interval, as after a dismissal.
+    void restart();
     void watchForResume();
     void checkIdleTimeout();
 

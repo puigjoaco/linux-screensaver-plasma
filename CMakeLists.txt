@@ -55,6 +55,8 @@ install(FILES data/applications/org.kde.plasmavisualscreensaver.desktop
         DESTINATION ${KDE_INSTALL_APPDIR})
 install(FILES data/autostart/org.kde.plasmavisualscreensaver.desktop
         DESTINATION ${KDE_INSTALL_AUTOSTARTDIR})
+install(FILES data/systemd/restart.conf
+        DESTINATION "${KDE_INSTALL_SYSTEMDUSERUNITDIR}/app-org.kde.plasmavisualscreensaver@autostart.service.d")
 install(FILES data/metainfo/org.kde.plasmavisualscreensaver.metainfo.xml
         DESTINATION ${KDE_INSTALL_METAINFODIR})
 install(FILES data/icons/org.kde.plasmavisualscreensaver.svg

@@ -2,6 +2,7 @@
 #pragma once
 
 #include "animationstate.h"
+#include "hangguard.h"
 
 #include <QObject>
 #include <QElapsedTimer>
@@ -96,6 +97,8 @@ private:
     int m_pendingViewDeletions = 0;
     QElapsedTimer m_inputGraceTimer;
     QSet<QQuickView *> m_mappingViews;
+    // Healthy pauses stay below 5 s, even resuming outputs on an overloaded machine.
+    HangGuard m_hangGuard {std::chrono::seconds(20)};
     bool m_teardownPending = false;
     bool m_visible = false;
     bool m_sharedAnimationActive = false;

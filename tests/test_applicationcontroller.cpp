@@ -13,6 +13,7 @@
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQmlComponent>
+#include <QQuickView>
 #include <QQuickWindow>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -311,17 +312,20 @@ private Q_SLOTS:
         controller.m_stateMachine.activationSucceeded();
         controller.requestDismissal("input");
         QCOMPARE(controller.m_stateMachine.state(), ScreensaverStateMachine::State::Dismissing);
-        QCOMPARE(controller.m_idleMonitor.m_freshIntervalTimer.interval(), 60000);
+        // Ten seconds early, so PowerDevil already enforces the inhibition if it
+        // turns the display off after the same number of minutes.
+        const auto expected = [](int minutes) { return minutes * 60000 - 10000; };
+        QCOMPARE(controller.m_idleMonitor.m_freshIntervalTimer.interval(), expected(1));
         const auto timerId = controller.m_idleMonitor.m_freshIntervalTimer.id();
         controller.m_idleMonitor.m_timeoutId = 42;
-        Q_EMIT KIdleTime::instance()->timeoutReached(42, 60000);
+        Q_EMIT KIdleTime::instance()->timeoutReached(42, expected(1));
         controller.m_configuration.setIdleMinutes(newMinutes);
         controller.m_configuration.save();
-        QCOMPARE(controller.m_idleMonitor.m_timeoutMilliseconds, 60000);
+        QCOMPARE(controller.m_idleMonitor.m_timeoutMilliseconds, expected(1));
         Q_EMIT controller.m_overlays.teardownCompleted();
         QCOMPARE(controller.m_stateMachine.state(), ScreensaverStateMachine::State::Waiting);
-        QCOMPARE(controller.m_idleMonitor.m_timeoutMilliseconds, newMinutes * 60000);
-        QCOMPARE(controller.m_idleMonitor.m_freshIntervalTimer.interval(), newMinutes * 60000);
+        QCOMPARE(controller.m_idleMonitor.m_timeoutMilliseconds, expected(newMinutes));
+        QCOMPARE(controller.m_idleMonitor.m_freshIntervalTimer.interval(), expected(newMinutes));
         QVERIFY(controller.m_idleMonitor.m_freshInterval);
         QVERIFY(controller.m_idleMonitor.m_freshIntervalTimer.isActive());
         QVERIFY(controller.m_requireFreshIdleInterval);
@@ -348,6 +352,67 @@ private Q_SLOTS:
         monitor.stop();
         Q_EMIT KIdleTime::instance()->timeoutReached(id, 40);
         QCOMPARE(idle.count(), 1);
+    }
+
+    void graphicsFailureDismissesAndDisarmsGuard()
+    {
+        ApplicationController controller;
+        disconnect(&controller.m_stateMachine, &ScreensaverStateMachine::activationRequested,
+                   &controller, &ApplicationController::activate);
+        QVERIFY(!controller.m_overlays.m_hangGuard.isActive());
+        controller.Preview();
+        controller.finishActivation();
+        QCOMPARE(controller.m_stateMachine.state(), ScreensaverStateMachine::State::Active);
+        QVERIFY(controller.m_overlays.m_hangGuard.isActive());
+        QTest::ignoreMessage(QtWarningMsg, "Screensaver graphics unavailable: test");
+        Q_EMIT controller.m_overlays.m_views.constBegin().value()->sceneGraphError(
+            QQuickWindow::ContextNotAvailable, QStringLiteral("test"));
+        QTRY_COMPARE(controller.m_stateMachine.state(), ScreensaverStateMachine::State::Waiting);
+        // Left armed, the guard would kill the idle service.
+        QVERIFY(!controller.m_overlays.m_hangGuard.isActive());
+        controller.m_idleMonitor.stop();
+    }
+
+    void otherInhibitionPostponesIdleActivation()
+    {
+        ApplicationController controller;
+        disconnect(&controller.m_stateMachine, &ScreensaverStateMachine::activationRequested,
+                   &controller, &ApplicationController::activate);
+        QSignalSpy activation(&controller.m_stateMachine, &ScreensaverStateMachine::activationRequested);
+        bool held = true;
+        controller.m_displayHeldByOthers = [&held] { return held; };
+        controller.m_configuration.setIdleMinutes(1);
+        controller.start();
+        const int id = 42;
+        const int interval = controller.m_idleMonitor.m_timeoutMilliseconds;
+        controller.m_idleMonitor.m_timeoutId = id; // No poller exists on the offscreen platform.
+        QTest::ignoreMessage(QtInfoMsg, "Postponing screensaver: another application is keeping the display awake");
+        Q_EMIT KIdleTime::instance()->timeoutReached(id, interval);
+        QCOMPARE(activation.count(), 0);
+        QCOMPARE(controller.m_stateMachine.state(), ScreensaverStateMachine::State::Waiting);
+
+        // The end of the inhibition alone must not cover the screen: another
+        // complete interval without activity is required.
+        held = false;
+        QCOMPARE(controller.m_idleMonitor.m_timeoutMilliseconds, interval);
+        QVERIFY(!controller.m_idleMonitor.m_backendIdle);
+        QVERIFY(controller.m_idleMonitor.m_freshIntervalTimer.isActive());
+        controller.m_idleMonitor.m_timeoutId = id;
+        Q_EMIT KIdleTime::instance()->timeoutReached(id, interval);
+        QCOMPARE(activation.count(), 0);
+        controller.m_idleMonitor.m_freshIntervalTimer.start(1);
+        QTRY_COMPARE(activation.count(), 1);
+        QVERIFY(!activation.constLast().constFirst().toBool());
+        controller.m_idleMonitor.stop(); // The disconnected activate() does this.
+        controller.requestDismissal("input");
+        QTRY_COMPARE(controller.m_stateMachine.state(), ScreensaverStateMachine::State::Waiting);
+
+        // An explicit preview always shows.
+        held = true;
+        controller.Preview();
+        QCOMPARE(activation.count(), 2);
+        QVERIFY(activation.constLast().constFirst().toBool());
+        controller.m_idleMonitor.stop();
     }
 
     void mappingResumeDoesNotDismiss()

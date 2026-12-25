@@ -3,6 +3,7 @@
 
 #include <QDBusConnection>
 #include <QDBusInterface>
+#include <QDBusMessage>
 #include <QDBusReply>
 #include <QDebug>
 #include <QRandomGenerator>
@@ -20,6 +21,25 @@ constexpr auto screenSaverService = "org.freedesktop.ScreenSaver";
 // The standard ScreenSaver API path, also exported by KScreenLocker.
 constexpr auto screenSaverPath = "/ScreenSaver";
 constexpr auto screenSaverInterface = "org.freedesktop.ScreenSaver";
+constexpr auto policyService = "org.kde.Solid.PowerManagement";
+constexpr auto policyPath = "/org/kde/Solid/PowerManagement/PolicyAgent";
+constexpr auto policyInterface = "org.kde.Solid.PowerManagement.PolicyAgent";
+
+// QDBusInterface introspects its target while it is constructed, which blocks
+// for the 25 s D-Bus timeout when the service hangs, even for NoBlock calls.
+QDBusMessage methodCall(const char *service, const QString &path, const char *interface,
+                        const char *method, const QVariantList &arguments = {})
+{
+    auto message = QDBusMessage::createMethodCall(QString::fromLatin1(service), path,
+                                                  QString::fromLatin1(interface), QString::fromLatin1(method));
+    message.setArguments(arguments);
+    return message;
+}
+
+void closePortalRequest(const QDBusObjectPath &handle)
+{
+    QDBusConnection::sessionBus().send(methodCall(portalService, handle.path(), requestInterface, "Close"));
+}
 }
 
 Inhibitor::Inhibitor(QObject *parent)
@@ -50,13 +70,6 @@ void Inhibitor::acquire()
 
 bool Inhibitor::beginPortalAcquire()
 {
-    QDBusInterface portal(QString::fromLatin1(portalService), QString::fromLatin1(portalPath),
-                          QString::fromLatin1(portalInhibitInterface), QDBusConnection::sessionBus());
-    if (!portal.isValid()) {
-        m_lastError = portal.lastError().message();
-        return false;
-    }
-
     QVariantMap options;
     const QString token = QStringLiteral("plasmavisualscreensaver_%1")
                               .arg(QRandomGenerator::global()->generate());
@@ -75,7 +88,9 @@ bool Inhibitor::beginPortalAcquire()
     m_portalHandle = QDBusObjectPath(predictedPath);
 
     // Portal flags: 4 = suspend, 8 = idle (which includes display power management).
-    const QDBusReply<QDBusObjectPath> reply = portal.call(QStringLiteral("Inhibit"), QString(), uint(4 | 8), options);
+    const QDBusReply<QDBusObjectPath> reply = QDBusConnection::sessionBus().call(
+        methodCall(portalService, QString::fromLatin1(portalPath), portalInhibitInterface, "Inhibit",
+                   {QString(), uint(4 | 8), options}));
     if (!reply.isValid() || reply.value().path().isEmpty()) {
         disconnectPortalResponse();
         m_portalHandle = QDBusObjectPath();
@@ -90,9 +105,7 @@ bool Inhibitor::beginPortalAcquire()
         if (m_backend == Backend::Portal) {
             m_portalHandle = reply.value();
         } else {
-            QDBusInterface request(QString::fromLatin1(portalService), reply.value().path(),
-                                   QString::fromLatin1(requestInterface), QDBusConnection::sessionBus());
-            request.call(QDBus::NoBlock, QStringLiteral("Close"));
+            closePortalRequest(reply.value());
             m_portalHandle = QDBusObjectPath();
         }
         return true;
@@ -102,9 +115,7 @@ bool Inhibitor::beginPortalAcquire()
         disconnectPortalResponse();
         if (!connectPortalResponse(m_portalHandle.path())) {
             m_lastError = QStringLiteral("Could not subscribe to the returned portal inhibition request");
-            QDBusInterface request(QString::fromLatin1(portalService), m_portalHandle.path(),
-                                   QString::fromLatin1(requestInterface), QDBusConnection::sessionBus());
-            request.call(QDBus::NoBlock, QStringLiteral("Close"));
+            closePortalRequest(m_portalHandle);
             m_portalHandle = QDBusObjectPath();
             return false;
         }
@@ -228,24 +239,16 @@ void Inhibitor::release()
     const bool cancelledAcquire = m_acquiring;
     m_acquiring = false;
     disconnectPortalResponse();
-    if (m_backend == Backend::Portal) {
-        QDBusInterface request(QString::fromLatin1(portalService), m_portalHandle.path(),
-                               QString::fromLatin1(requestInterface), QDBusConnection::sessionBus());
-        request.call(QDBus::NoBlock, QStringLiteral("Close"));
-    } else if (cancelledAcquire && !m_portalHandle.path().isEmpty()) {
-        QDBusInterface request(QString::fromLatin1(portalService), m_portalHandle.path(),
-                               QString::fromLatin1(requestInterface), QDBusConnection::sessionBus());
-        request.call(QDBus::NoBlock, QStringLiteral("Close"));
+    if (m_backend == Backend::Portal || (cancelledAcquire && !m_portalHandle.path().isEmpty())) {
+        closePortalRequest(m_portalHandle);
     }
     if (m_screenSaverHeld) {
-        QDBusInterface screenSaver(QString::fromLatin1(screenSaverService), QString::fromLatin1(screenSaverPath),
-                                   QString::fromLatin1(screenSaverInterface), QDBusConnection::sessionBus());
-        screenSaver.call(QDBus::NoBlock, QStringLiteral("UnInhibit"), m_screenSaverCookie);
+        QDBusConnection::sessionBus().send(methodCall(screenSaverService, QString::fromLatin1(screenSaverPath),
+                                                      screenSaverInterface, "UnInhibit", {m_screenSaverCookie}));
     }
     if (m_powerHeld) {
-        QDBusInterface power(QString::fromLatin1(powerService), QString::fromLatin1(powerPath),
-                             QString::fromLatin1(powerInterface), QDBusConnection::sessionBus());
-        power.call(QDBus::NoBlock, QStringLiteral("UnInhibit"), m_powerCookie);
+        QDBusConnection::sessionBus().send(methodCall(powerService, QString::fromLatin1(powerPath),
+                                                      powerInterface, "UnInhibit", {m_powerCookie}));
     }
     m_backend = Backend::None;
     m_portalHandle = QDBusObjectPath();
@@ -261,6 +264,19 @@ void Inhibitor::release()
 bool Inhibitor::isHeld() const
 {
     return m_backend != Backend::None;
+}
+
+bool Inhibitor::heldByOthers()
+{
+    // PowerDevil collects the ScreenSaver, portal and logind idle inhibitions.
+    // KWin already withholds idle notifications for Wayland idle inhibitors.
+    auto query = methodCall(policyService, QString::fromLatin1(policyPath), policyInterface, "HasInhibition",
+                            {uint(4)}); // ChangeScreenSettings
+    query.setAutoStartService(false);
+    // Without an answer, activate as usual. Nothing is on screen while this
+    // waits, but a stuck service must not freeze the settings window.
+    const QDBusReply<bool> reply = QDBusConnection::sessionBus().call(query, QDBus::Block, 1000);
+    return reply.isValid() && reply.value();
 }
 
 QString Inhibitor::lastError() const

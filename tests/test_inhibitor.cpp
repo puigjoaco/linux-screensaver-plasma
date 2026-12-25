@@ -5,8 +5,14 @@
 #include <QDBusConnectionInterface>
 #include <QDBusContext>
 #include <QDBusError>
+#include <QDBusObjectPath>
+#include <QDBusVirtualObject>
+#include <QElapsedTimer>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTest>
+#include <QThread>
+#include <atomic>
 
 class FakeScreenSaver final : public QObject, protected QDBusContext
 {
@@ -67,6 +73,49 @@ public Q_SLOTS:
     void UnInhibit(uint value)
     {
         releasedCookies.append(value);
+    }
+};
+
+class FakePolicyAgent final : public QObject, protected QDBusContext
+{
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.kde.Solid.PowerManagement.PolicyAgent")
+
+public:
+    bool held = false;
+    bool reject = false;
+    QList<uint> queriedPolicies;
+
+public Q_SLOTS:
+    bool HasInhibition(uint policies)
+    {
+        queriedPolicies.append(policies);
+        if (reject) sendErrorReply(QDBusError::Failed, QStringLiteral("PolicyAgent refused the query"));
+        return held;
+    }
+};
+
+// Grants an inhibition like a healthy portal, then never answers again. It has
+// its own connection and thread because the inhibitor blocks on some calls.
+class HungPortal final : public QDBusVirtualObject
+{
+public:
+    std::atomic<int> closeCalls = 0;
+
+    QString introspect(const QString &) const override { return {}; }
+    bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override
+    {
+        if (message.member() == QStringLiteral("Close")) ++closeCalls;
+        if (message.member() != QStringLiteral("Inhibit")) return true; // Handled, but never replied to.
+        QString sender = message.service().mid(1);
+        sender.replace(QLatin1Char('.'), QLatin1Char('_'));
+        const auto token = qdbus_cast<QVariantMap>(message.arguments().at(2)).value(QStringLiteral("handle_token"));
+        const QString path = QStringLiteral("/org/freedesktop/portal/desktop/request/%1/%2").arg(sender, token.toString());
+        connection.send(message.createReply(QVariant::fromValue(QDBusObjectPath(path))));
+        auto response = QDBusMessage::createSignal(path, QStringLiteral("org.freedesktop.portal.Request"),
+                                                   QStringLiteral("Response"));
+        response << uint(0) << QVariantMap();
+        return connection.send(response);
     }
 };
 
@@ -289,6 +338,74 @@ private Q_SLOTS:
         } else {
             QTRY_COMPARE(m_screenSaver.releasedCookies, QList<uint>{0});
         }
+    }
+
+    void reportsOtherInhibitions_data()
+    {
+        QTest::addColumn<bool>("servicePresent");
+        QTest::addColumn<bool>("held");
+        QTest::addColumn<bool>("reject");
+        QTest::addColumn<bool>("expected");
+        QTest::newRow("held") << true << true << false << true;
+        QTest::newRow("not-held") << true << false << false << false;
+        // An unanswered query must not keep the screensaver from starting.
+        QTest::newRow("absent") << false << true << false << false;
+        QTest::newRow("method-rejected") << true << true << true << false;
+    }
+
+    void reportsOtherInhibitions()
+    {
+        QFETCH(bool, servicePresent);
+        QFETCH(bool, held);
+        QFETCH(bool, reject);
+        QFETCH(bool, expected);
+        const auto service = QStringLiteral("org.kde.Solid.PowerManagement");
+        const auto path = QStringLiteral("/org/kde/Solid/PowerManagement/PolicyAgent");
+        FakePolicyAgent agent;
+        agent.held = held;
+        agent.reject = reject;
+        auto bus = QDBusConnection::sessionBus();
+        const auto unregister = qScopeGuard([&] {
+            bus.unregisterService(service);
+            bus.unregisterObject(path);
+        });
+        if (servicePresent) {
+            QVERIFY(bus.registerObject(path, &agent, QDBusConnection::ExportAllSlots));
+            QVERIFY(bus.registerService(service));
+        }
+        QCOMPARE(Inhibitor::heldByOthers(), expected);
+        // Only display inhibitions count, not applications blocking suspend.
+        QCOMPARE(agent.queriedPolicies, servicePresent ? QList<uint>{4} : QList<uint>{});
+    }
+
+    void releaseDoesNotWaitForHungPortal()
+    {
+        HungPortal portal;
+        QThread thread;
+        portal.moveToThread(&thread);
+        thread.start();
+        const auto name = QStringLiteral("hung-portal");
+        auto bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, name);
+        const auto cleanUp = qScopeGuard([&] {
+            QDBusConnection::disconnectFromBus(name);
+            thread.quit();
+            thread.wait();
+        });
+        QVERIFY(bus.registerVirtualObject(QStringLiteral("/org/freedesktop/portal/desktop"), &portal,
+                                          QDBusConnection::SubPath));
+        QVERIFY(bus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")));
+        Inhibitor inhibitor;
+        QSignalSpy acquired(&inhibitor, &Inhibitor::acquired);
+        inhibitor.acquire();
+        QTRY_COMPARE(acquired.count(), 1);
+
+        // The dismissal runs this while the overlays may still cover the desktop.
+        QElapsedTimer timer;
+        timer.start();
+        inhibitor.release();
+        QVERIFY2(timer.elapsed() < 1000, qPrintable(QString::number(timer.elapsed())));
+        QVERIFY(!inhibitor.isHeld());
+        QTRY_COMPARE(portal.closeCalls.load(), 1);
     }
 
     void bothServicesAbsent()
