@@ -74,6 +74,11 @@ add_executable(test-statemachine
 target_link_libraries(test-statemachine PRIVATE Qt6::Core Qt6::Test)
 add_test(NAME state-machine COMMAND test-statemachine)
 
+add_executable(test-hangguard test_hangguard.cpp ../src/hangguard.h)
+target_include_directories(test-hangguard PRIVATE ../src)
+target_link_libraries(test-hangguard PRIVATE Qt6::Core Qt6::Test)
+add_test(NAME hang-guard COMMAND test-hangguard)
+
 add_executable(test-inhibitor
     test_inhibitor.cpp
     ../src/inhibitor.cpp
@@ -249,7 +254,7 @@ add_test(NAME application-controller COMMAND test-applicationcontroller
     settingsQmlDependenciesAreAvailable reportsRealInhibitorFailureOnlyForPreview exposesReactiveMonitorCount
     settingsWindowLoadsFromResources mapsTechnicalInhibitorErrors busyPreviewReportsFailure updateCenterReportsDestination updateLookupRejectsInvalidResponses
     logsActivationSourceAndDismissalReason dismissalGatesIdleAndPreview freshIdleIntervalResetsOnResume freshIntervalAloneDoesNotActivate mappingResumeDoesNotDismiss
-    pendingResumeRearmIsInvalidated teardownReconcilesIdleConfiguration)
+    pendingResumeRearmIsInvalidated teardownReconcilesIdleConfiguration otherInhibitionPostponesIdleActivation graphicsFailureDismissesAndDisarmsGuard)
 add_test(NAME application-controller-no-screens COMMAND test-applicationcontroller
     -platform "offscreen:configfile=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/offscreen-no-screens.json"
     noUsableScreenReportsPreviewFailure)

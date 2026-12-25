@@ -25,8 +25,16 @@ ApplicationController::ApplicationController(QObject *parent)
 {
     connect(qGuiApp, &QGuiApplication::screenAdded, this, &ApplicationController::monitorCountChanged);
     connect(qGuiApp, &QGuiApplication::screenRemoved, this, &ApplicationController::monitorCountChanged);
-    connect(&m_idleMonitor, &IdleMonitor::idleTimeoutReached,
-            &m_stateMachine, &ScreensaverStateMachine::idleTimeoutReached);
+    connect(&m_idleMonitor, &IdleMonitor::idleTimeoutReached, this, [this] {
+        // Leave video, presentations and remote sessions uncovered. A preview
+        // is an explicit request and never comes through here.
+        if (m_stateMachine.state() == ScreensaverStateMachine::State::Waiting && m_displayHeldByOthers()) {
+            qInfo() << "Postponing screensaver: another application is keeping the display awake";
+            m_idleMonitor.restart();
+            return;
+        }
+        m_stateMachine.idleTimeoutReached();
+    });
     connect(&m_idleMonitor, &IdleMonitor::activityResumed, this, [this] {
         if (m_stateMachine.isActive()) {
             // Surface mapping can produce a compositor resume without user input.
@@ -262,11 +270,11 @@ void ApplicationController::dismiss()
     m_activationIsPreview = false;
     m_requireFreshIdleInterval = true;
     if (!m_quitting) {
-        constexpr int millisecondsPerMinute = 60 * 1000;
-        m_idleMonitor.start(m_configuration.idleMinutes() * millisecondsPerMinute, true);
+        m_idleMonitor.start(idleTimeoutMilliseconds(), true);
     }
-    m_inhibitor.release();
+    // Uncover the desktop before talking to any service.
     m_overlays.hide();
+    m_inhibitor.release();
 }
 
 void ApplicationController::scheduleIdleTimeout()
@@ -274,6 +282,15 @@ void ApplicationController::scheduleIdleTimeout()
     if (m_quitting || m_stateMachine.state() != ScreensaverStateMachine::State::Waiting) {
         return;
     }
+    m_idleMonitor.start(idleTimeoutMilliseconds(), m_requireFreshIdleInterval);
+}
+
+int ApplicationController::idleTimeoutMilliseconds() const
+{
+    // PowerDevil enforces an inhibition five seconds after it is requested. If
+    // Plasma turns the display off after the same interval, asking on time is
+    // too late and the screensaver would run behind a dark display. Start early.
     constexpr int millisecondsPerMinute = 60 * 1000;
-    m_idleMonitor.start(m_configuration.idleMinutes() * millisecondsPerMinute, m_requireFreshIdleInterval);
+    constexpr int inhibitionLeadMilliseconds = 10 * 1000;
+    return m_configuration.idleMinutes() * millisecondsPerMinute - inhibitionLeadMilliseconds;
 }

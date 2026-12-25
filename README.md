@@ -156,7 +156,9 @@ exists.
 
 ## Architecture
 
-- `IdleMonitor` registers a `KIdleTime` timeout and arms
+- `IdleMonitor` registers a `KIdleTime` timeout ten seconds before the
+  configured interval, because PowerDevil enforces a new inhibition after five
+  seconds and may turn the display off after the same interval. It arms
   `catchNextResumeEvent()` while the visual is active. It does not read or poll
   `/dev/input`.
 - `ScreensaverStateMachine` owns the waiting/activating/active transitions and
@@ -166,11 +168,20 @@ exists.
   output. Qt screen add/remove and geometry signals handle hot-plug, resizing,
   rotation, and rearrangement. Optional exclusive zone `-1` coverage extends
   surfaces beneath Plasma panels without changing panel configuration.
+- `HangGuard` covers the overlays' worst case: they hide every output and take
+  the keyboard, so a frozen process would lock the user out. While they are on
+  screen, a kernel timer kills the process after 20 seconds without a response
+  from its main thread, and KWin removes the windows. A systemd drop-in for the
+  autostart unit then starts the service again.
 - `Inhibitor` requests the XDG Desktop Portal `Inhibit` API with both idle and
   suspend flags. If the portal fails it requires `org.freedesktop.ScreenSaver.Inhibit`
   for idle/display/locking inhibition and also attempts
   `org.freedesktop.PowerManagement.Inhibit` for suspend inhibition. Activation is
   refused if ScreenSaver inhibition fails; any suspend cookie is then released.
+  Before an idle activation it also asks PowerDevil whether another application
+  is keeping the display awake, such as a video call, presentation or remote
+  session. If so, the screensaver waits for another complete idle interval.
+  Previews are never postponed.
 - `ApplicationController` ties those components together and exports
   single-instance D-Bus commands for settings, preview, and quit.
 - Animation and background are independent. Replaceable animation modules
@@ -346,7 +357,8 @@ directory is on `PATH` when Plasma processes autostart entries:
 cmake -S . -B build-user -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$HOME/.local" \
-  -DKDE_INSTALL_AUTOSTARTDIR="$HOME/.config/autostart"
+  -DKDE_INSTALL_AUTOSTARTDIR="$HOME/.config/autostart" \
+  -DKDE_INSTALL_SYSTEMDUSERUNITDIR="$HOME/.local/share/systemd/user"
 cmake --build build-user
 cmake --install build-user
 ```
@@ -357,9 +369,10 @@ To uninstall, use the install manifest generated for the same build tree:
 sudo xargs -d '\n' rm -v < build/install_manifest.txt
 ```
 
-Omit `sudo` when uninstalling a user-local build. The explicit autostart
-destination in the user-local configuration is important: XDG reads per-user
-autostart entries from `~/.config/autostart`, not `~/.local/etc/xdg/autostart`.
+Omit `sudo` when uninstalling a user-local build. The explicit destinations in
+the user-local configuration are important: XDG reads per-user autostart entries
+from `~/.config/autostart`, not `~/.local/etc/xdg/autostart`, and systemd reads
+per-user units from `~/.local/share/systemd/user`, not `~/.local/lib/systemd/user`.
 
 The settings file is deliberately not removed. It can be deleted separately:
 
@@ -552,7 +565,9 @@ session:
    `plasma-visual-screensaver --version`, then select **Check for Updates** and
    verify that KDE Discover opens its system update page.
 9. Let the configured idle interval expire naturally. Confirm activity dismisses
-   it and that another complete idle interval activates it again.
+   it and that another complete idle interval activates it again. Repeat while
+   `systemd-inhibit --what=idle sleep 1h` runs: the overlay must not appear until
+   a complete interval after stopping that command.
 10. Suspend and resume both while waiting and while preview is active. Confirm no
    stale overlay or inhibitor remains after resume. (The active inhibitor may
    intentionally defer an automatic suspend until dismissal.)
@@ -602,12 +617,19 @@ session:
   `kscreen-doctor -o`, then retry after restarting the process. LayerShellQt and
   KWin must both support the layer-shell protocol.
 - **No idle activation:** use `qdbus6 org.kde.KIdleTime /KIdleTime` only for
-  diagnostics if available, and check process logs. Do not disable Plasma's lock
-  or power settings to diagnose this application.
+  diagnostics if available, and check process logs. `Postponing screensaver`
+  means that another application is keeping the display awake; the
+  `ActiveInhibitions` query above names it as an `idle` inhibition. Do not
+  disable Plasma's lock or power settings to diagnose this application.
 - **Animation looks uneven:** select “Match each monitor” and confirm Plasma is
   actually using the expected modes with `kscreen-doctor -o`. For diagnostics,
   run a preview with `QSG_RENDER_TIMING=1`; `perWindowFrameDelta` reports the
   measured render cadence. Fixed caps intentionally trade smoothness for power.
+- **The service restarted by itself:** after a crash or a frozen overlay,
+  `systemctl --user status app-org.kde.plasmavisualscreensaver@autostart` and
+  `journalctl --user` show the cause; `status=9/KILL` is the hang guard. Five
+  failures within two hours stop the retries until the next login. After fixing
+  the cause, `systemctl --user reset-failed` on that unit lets it start again.
 - **Autostart cannot find a user-local binary:** add `~/.local/bin` to the
   environment imported by the Plasma user session, or use a system-wide install.
 

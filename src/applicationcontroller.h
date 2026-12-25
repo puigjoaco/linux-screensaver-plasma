@@ -6,6 +6,7 @@
 #include <QPointer>
 #include <QString>
 #include <QUrl>
+#include <functional>
 #include <memory>
 
 #include "configuration.h"
@@ -62,6 +63,7 @@ private Q_SLOTS:
 
 private:
     void requestDismissal(const char *reason);
+    int idleTimeoutMilliseconds() const;
 
     QNetworkAccessManager m_updateNetwork;
     QPointer<QNetworkReply> m_updateReply;
@@ -69,6 +71,8 @@ private:
     Configuration m_configuration;
     IdleMonitor m_idleMonitor;
     Inhibitor m_inhibitor;
+    // Replaceable by the offscreen tests, which have no session bus.
+    std::function<bool()> m_displayHeldByOthers = &Inhibitor::heldByOthers;
     OverlayManager m_overlays;
     ScreensaverStateMachine m_stateMachine;
     std::unique_ptr<QQmlApplicationEngine> m_settingsEngine;

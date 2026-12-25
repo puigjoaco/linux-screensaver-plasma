@@ -79,6 +79,7 @@ set(screensaver_sources
     configuration.h
     fireflyrenderer.cpp
     fireflyrenderer.h
+    hangguard.h
     idlemonitor.cpp
     idlemonitor.h
     inhibitor.cpp
