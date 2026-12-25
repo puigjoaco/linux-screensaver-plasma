@@ -186,6 +186,7 @@ class MigrationTest(unittest.TestCase):
 
         with patch.dict(os.environ), patch.object(baseline.urllib.request, 'urlopen', side_effect=urlopen):
             os.environ.pop('RELEASE_FORGE', None)
+            os.environ.pop('GITHUB_REPOSITORY', None)  # Set by GitHub Actions, also on forks.
             target = self.directory / 'github'
             baseline.download_baseline(target)
         self.assertTrue((target / 'release-prefix/usr/bin/plasma-visual-screensaver').exists())
