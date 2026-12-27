@@ -83,6 +83,9 @@ bool OverlayManager::show()
     if (m_teardownPending || m_pendingViewDeletions != 0) return false;
 
     m_visible = true;
+#ifndef PVS_ENABLE_VISUAL_CAPTURE // Captures seek through minutes of simulation.
+    m_hangGuard.start();
+#endif
     m_depthGpuFailed = false;
     m_inputGraceTimer.start();
     qApp->installEventFilter(this);
@@ -157,6 +160,7 @@ void OverlayManager::finishTeardown()
 {
     if (!m_teardownPending || m_visible || m_pendingViewDeletions != 0) return;
     m_teardownPending = false;
+    m_hangGuard.stop();
     reclaimReleasedMemory();
     Q_EMIT teardownCompleted();
 }
@@ -180,6 +184,12 @@ bool OverlayManager::addScreen(QScreen *screen)
     view->setPersistentSceneGraph(false);
     view->setObjectName(QStringLiteral("screensaver-%1").arg(screen->name()));
     view->setColor(Qt::black);
+    // Qt aborts the process when nothing handles this error.
+    connect(view, &QQuickWindow::sceneGraphError, this,
+            [this](QQuickWindow::SceneGraphError, const QString &message) {
+        qWarning().noquote() << "Screensaver graphics unavailable:" << message;
+        if (m_visible) Q_EMIT overlayUnavailable();
+    }, Qt::QueuedConnection);
     view->setResizeMode(QQuickView::SizeRootObjectToView);
     view->setFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     view->setScreen(screen);

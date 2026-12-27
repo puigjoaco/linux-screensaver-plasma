@@ -66,6 +66,13 @@ void IdleMonitor::stop()
     m_setResumeWatching(false);
 }
 
+void IdleMonitor::restart()
+{
+    const int timeoutMilliseconds = m_timeoutMilliseconds;
+    stop();
+    start(timeoutMilliseconds, true);
+}
+
 void IdleMonitor::watchForResume()
 {
     stop();
